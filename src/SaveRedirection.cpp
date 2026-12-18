@@ -43,7 +43,7 @@ void SaveRedirectionCleanUp() {
     }
 }
 
-void CopyExistingFiles() {
+bool CopyExistingFiles() {
     nn::act::Initialize();
     nn::act::PersistentId persistentId = nn::act::GetPersistentId();
     nn::act::Finalize();
@@ -52,7 +52,10 @@ void CopyExistingFiles() {
     std::string userLegacy   = string_format("%s/%08X", getBaseSavePathLegacyFS().c_str(), 0x80000000 | persistentId);
     std::string userOriginal = string_format("fs:/vol/save/%08X", 0x80000000 | persistentId);
 
-    FSUtils::CreateSubfolder(user.c_str());
+    if (!FSUtils::CreateSubfolder(user.c_str())) {
+        DEBUG_FUNCTION_LINE_ERR("Failed to create save directory %s", user.c_str());
+        return false;
+    }
 
     auto BaristaAccountSaveFilePathNew      = user + "/BaristaAccountSaveFile.dat";
     auto BaristaAccountSaveFilePathOriginal = userOriginal + "/BaristaAccountSaveFile.dat";
@@ -62,6 +65,7 @@ void CopyExistingFiles() {
             DEBUG_FUNCTION_LINE("Copy %s to %s", BaristaAccountSaveFilePathLegacy.c_str(), BaristaAccountSaveFilePathNew.c_str());
             if (!FSUtils::copyFile(BaristaAccountSaveFilePathLegacy, BaristaAccountSaveFilePathNew)) {
                 DEBUG_FUNCTION_LINE_ERR("Failed to copy file: %s -> %s", BaristaAccountSaveFilePathLegacy.c_str(), BaristaAccountSaveFilePathNew.c_str());
+                return false;
             } else {
                 if (remove(BaristaAccountSaveFilePathLegacy.c_str()) < 0) {
                     DEBUG_FUNCTION_LINE_ERR("Failed to delete %s", BaristaAccountSaveFilePathLegacy.c_str());
@@ -71,14 +75,19 @@ void CopyExistingFiles() {
             DEBUG_FUNCTION_LINE("Copy %s to %s", BaristaAccountSaveFilePathOriginal.c_str(), BaristaAccountSaveFilePathNew.c_str());
             if (!FSUtils::copyFile(BaristaAccountSaveFilePathOriginal, BaristaAccountSaveFilePathNew)) {
                 DEBUG_FUNCTION_LINE_ERR("Failed to copy file: %s -> %s", BaristaAccountSaveFilePathOriginal.c_str(), BaristaAccountSaveFilePathNew.c_str());
+                return false;
             }
         }
     }
+    return true;
 }
 
 void initSaveData() {
     SaveRedirectionCleanUp();
-    CopyExistingFiles();
+    if (!CopyExistingFiles()) {
+        NotificationModule_AddErrorNotification("homebrew on menu plugin: Failed to copy and verify the menu save. SD save redirection was skipped.");
+        return;
+    }
 
     nn::act::Initialize();
     nn::act::PersistentId persistentId = nn::act::GetPersistentId();

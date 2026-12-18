@@ -1,9 +1,11 @@
 #include "fs/FSUtils.h"
 #include "fs/CFile.hpp"
 #include "utils/logger.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -141,37 +143,100 @@ int32_t FSUtils::saveBufferToFile(const char *path, void *buffer, uint32_t size)
 }
 
 bool FSUtils::copyFile(const std::string &in, const std::string &out) {
-    // Using C++ buffers is **really** slow. Copying in 1023 byte chunks.
-    // Let's do it the old way.
-    size_t size;
-
-    int source = open(in.c_str(), O_RDONLY, 0);
+    int source = open(in.c_str(), O_RDONLY);
     if (source < 0) {
         DEBUG_FUNCTION_LINE_ERR("Failed to open source %s", in.c_str());
-
         return false;
     }
-    int dest = open(out.c_str(), 0x602, 0644);
-    if (dest < 0) {
-        DEBUG_FUNCTION_LINE_ERR("Failed to open dest %s", out.c_str());
+
+    // Each copy owns its temporary file, including across concurrent attempts.
+    std::string temporaryPath = out + ".tmp.XXXXXX";
+    int destination = mkstemp(temporaryPath.data());
+    if (destination < 0) {
+        DEBUG_FUNCTION_LINE_ERR("Failed to create temporary copy for %s", out.c_str());
         close(source);
         return false;
     }
 
-    auto bufferSize = 128 * 1024;
-    char *buf       = (char *) malloc(bufferSize);
-    if (buf == nullptr) {
-        DEBUG_FUNCTION_LINE_ERR("Failed to alloc buffer");
-        return false;
+    constexpr size_t bufferSize = 16 * 1024;
+    auto *buffer = static_cast<char *>(malloc(bufferSize * 2));
+    bool success = buffer != nullptr;
+    auto readChunk = [](int descriptor, char *data, size_t length) {
+        ssize_t result;
+        do {
+            result = read(descriptor, data, length);
+        } while (result < 0 && errno == EINTR);
+        return result;
+    };
+
+    while (success) {
+        ssize_t size = readChunk(source, buffer, bufferSize);
+        if (size <= 0) {
+            success = size == 0;
+            break;
+        }
+        ssize_t offset = 0;
+        while (offset < size) {
+            ssize_t written = write(destination, buffer + offset, size - offset);
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            if (written <= 0) {
+                success = false;
+                break;
+            }
+            offset += written;
+        }
+    }
+    if (close(source) != 0) {
+        success = false;
+    }
+    if (close(destination) != 0) {
+        success = false;
     }
 
-    while ((size = read(source, buf, bufferSize)) > 0) {
-        write(dest, buf, size);
+    // Reopen and compare every byte before publishing the destination.
+    if (success) {
+        source      = open(in.c_str(), O_RDONLY);
+        destination = open(temporaryPath.c_str(), O_RDONLY);
+        success     = source >= 0 && destination >= 0;
+        while (success) {
+            ssize_t sourceSize = readChunk(source, buffer, bufferSize);
+            if (sourceSize < 0) {
+                success = false;
+                break;
+            }
+            ssize_t offset = 0;
+            while (offset < sourceSize) {
+                ssize_t size = readChunk(destination, buffer + bufferSize + offset, sourceSize - offset);
+                if (size <= 0) {
+                    success = false;
+                    break;
+                }
+                offset += size;
+            }
+            if (!success || memcmp(buffer, buffer + bufferSize, sourceSize) != 0) {
+                success = false;
+                break;
+            }
+            if (sourceSize == 0) {
+                success = readChunk(destination, buffer + bufferSize, 1) == 0;
+                break;
+            }
+        }
+        if (source >= 0 && close(source) != 0) {
+            success = false;
+        }
+        if (destination >= 0 && close(destination) != 0) {
+            success = false;
+        }
     }
 
-    free(buf);
-
-    close(source);
-    close(dest);
-    return true;
+    free(buffer);
+    if (success && rename(temporaryPath.c_str(), out.c_str()) == 0) {
+        return true;
+    }
+    DEBUG_FUNCTION_LINE_ERR("Failed to copy and verify %s -> %s", in.c_str(), out.c_str());
+    remove(temporaryPath.c_str());
+    return false;
 }

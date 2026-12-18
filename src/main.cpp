@@ -52,9 +52,8 @@ WUPS_PLUGIN_LICENSE("GPL");
 #define UPPER_TITLE_ID_HOMEBREW 0x0005000F
 #define TITLE_ID_HOMEBREW_MASK  (((uint64_t) UPPER_TITLE_ID_HOMEBREW) << 32)
 
-ACPMetaXml gLaunchXML                        = {};
-MCPTitleListType current_launched_title_info = {};
-BOOL gHomebrewLaunched                       = {};
+ACPMetaXml gLaunchXML  = {};
+BOOL gHomebrewLaunched = {};
 
 std::mutex fileInfosMutex;
 std::forward_list<std::shared_ptr<FileInfos>> fileInfos;
@@ -99,7 +98,6 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 void ConfigMenuClosedCallback();
 
 INITIALIZE_PLUGIN() {
-    memset((void *) &current_launched_title_info, 0, sizeof(current_launched_title_info));
     memset((void *) &gLaunchXML, 0, sizeof(gLaunchXML));
     gHomebrewLaunched = FALSE;
 
@@ -641,21 +639,20 @@ DECL_FUNCTION(int32_t, MCP_TitleList, uint32_t handle, uint32_t *outTitleCount, 
 }
 
 DECL_FUNCTION(int32_t, ACPCheckTitleLaunchByTitleListTypeEx, MCPTitleListType *title, uint32_t u2) {
-    if ((title->titleId & TITLE_ID_HOMEBREW_MASK) == TITLE_ID_HOMEBREW_MASK) {
-        std::lock_guard<std::mutex> lock(fileInfosMutex);
+    gHomebrewLaunched = FALSE;
+    gLaunchXML       = {};
+    if ((title->titleId >> 32) == UPPER_TITLE_ID_HOMEBREW) {
         auto fileInfo = getIDByLowerTitleID(title->titleId & 0xFFFFFFFF);
         if (fileInfo.has_value()) {
-            DEBUG_FUNCTION_LINE("Starting a homebrew title");
+            DEBUG_FUNCTION_LINE("Checking a homebrew title");
 
             fillXmlForTitleID((title->titleId & 0xFFFFFFFF00000000) >> 32, (title->titleId & 0xFFFFFFFF), &gLaunchXML);
 
             gHomebrewLaunched = TRUE;
 
-            if (RPXLoader_PrepareLaunchFromSD(fileInfo.value()->relativeFilepath.c_str()) == RPX_LOADER_RESULT_SUCCESS) {
-                return 0;
-            }
-
-            DEBUG_FUNCTION_LINE_ERR("Failed to prepare launch for %s", fileInfo.value()->relativeFilepath.c_str());
+            // Keep metadata available for the splash, but defer executable preparation
+            // until the menu has finished the checks that the user can cancel.
+            return 0;
         } else {
             DEBUG_FUNCTION_LINE_ERR("Failed to get info for titleID %016llX", title->titleId);
         }
@@ -752,12 +749,44 @@ DECL_FUNCTION(int32_t, ACPGetTitleMetaDirByDevice, uint32_t titleid_upper, uint3
 DECL_FUNCTION(int32_t, _SYSLaunchTitleByPathFromLauncher, char *pathToLoad, uint32_t u2) {
     const char *start = "/custom/";
     if (strncmp(pathToLoad, start, strlen(start)) == 0) {
-        strcpy(current_launched_title_info.path, pathToLoad);
+        gHomebrewLaunched = FALSE;
+        gLaunchXML       = {};
+        std::shared_ptr<FileInfos> selectedFile;
+        {
+            std::lock_guard<std::mutex> lock(fileInfosMutex);
+            for (auto &fileInfo : fileInfos) {
+                if (strcmp(fileInfo->titleInfo.path, pathToLoad) == 0) {
+                    selectedFile = fileInfo;
+                    break;
+                }
+            }
+        }
+        if (!selectedFile) {
+            DEBUG_FUNCTION_LINE_ERR("Failed to find homebrew for path %s", pathToLoad);
+            return -1;
+        }
+
+        fillXmlForTitleID(UPPER_TITLE_ID_HOMEBREW, selectedFile->lowerTitleID, &gLaunchXML);
+        auto status = RPXLoader_PrepareLaunchFromSD(selectedFile->relativeFilepath.c_str());
+        if (status != RPX_LOADER_RESULT_SUCCESS) {
+            DEBUG_FUNCTION_LINE_ERR("Failed to prepare launch for %s: %s [%d]", selectedFile->relativeFilepath.c_str(), RPXLoader_GetStatusStr(status), status);
+            gLaunchXML = {};
+            return -1;
+        }
+
+        gHomebrewLaunched = TRUE;
         uint64_t titleID = _SYSGetSystemApplicationTitleId(SYSTEM_APP_ID_HEALTH_AND_SAFETY);
         snprintf(pathToLoad, 47, "/vol/storage_mlc01/sys/title/%08x/%08x", (uint32_t) (titleID >> 32), (uint32_t) (0x00000000FFFFFFFF & titleID));
+    } else {
+        gHomebrewLaunched = FALSE;
+        gLaunchXML       = {};
     }
 
     int32_t result = real__SYSLaunchTitleByPathFromLauncher(pathToLoad, strlen(pathToLoad));
+    if (result < 0) {
+        gHomebrewLaunched = FALSE;
+        gLaunchXML       = {};
+    }
     return result;
 }
 
